@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -385,6 +386,54 @@ func TestQueryWaitTimeout(t *testing.T) {
 	_, err = waiter.Exec(ctx, "SELECT 1")
 	if err == nil || !strings.Contains(err.Error(), "query_wait_timeout") {
 		t.Fatalf("err = %v, want query_wait_timeout", err)
+	}
+}
+
+// TestBackendRecoveryAdminFields checks that the admin API exposes the recovery window state.
+// A healthy pool reports the healthy state and a full effective cap; the state machine itself
+// (backoff, probing, recovering) is covered by the pool unit tests that can simulate outages.
+func TestBackendRecoveryAdminFields(t *testing.T) {
+	a, _ := startPgmux(t, options{poolSize: 3})
+	c := connect(t, appDSN(a))
+	mustExec(t, c, "SELECT 1")
+
+	resp, err := http.Get("http://" + a.AdminAddr() + "/pools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var pools []map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&pools); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, p := range pools {
+		if p["database"] != "appdb" {
+			continue
+		}
+		found = true
+		if p["backend_state"] != "healthy" {
+			t.Fatalf("backend_state = %v, want healthy", p["backend_state"])
+		}
+		if eff, ok := p["effective_max"].(float64); !ok || eff != 3 {
+			t.Fatalf("effective_max = %v, want 3", p["effective_max"])
+		}
+		if _, ok := p["dial_failures"].(float64); !ok {
+			t.Fatalf("dial_failures missing from pool stats: %v", p)
+		}
+	}
+	if !found {
+		t.Fatal("appdb pool not reported by the admin API")
+	}
+
+	mr, err := http.Get("http://" + a.AdminAddr() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Body.Close()
+	data, _ := io.ReadAll(mr.Body)
+	if !strings.Contains(string(data), "pgmux_backend_state") {
+		t.Fatal("pgmux_backend_state gauge missing from metrics")
 	}
 }
 

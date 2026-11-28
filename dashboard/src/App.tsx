@@ -63,6 +63,7 @@ function PoolTable({ pools }: { pools: PoolStats[] }) {
               <th>User</th>
               <th>Database</th>
               <th>Mode</th>
+              <th>Backend</th>
               <th className="num">Clients</th>
               <th className="num">Waiting</th>
               <th className="num">Active</th>
@@ -73,7 +74,8 @@ function PoolTable({ pools }: { pools: PoolStats[] }) {
           </thead>
           <tbody>
             {pools.map((p) => {
-              const pct = p.max_size ? Math.round((p.servers_active / p.max_size) * 100) : 0;
+              const cap = p.effective_max || p.max_size;
+              const pct = cap ? Math.round((p.servers_active / cap) * 100) : 0;
               return (
                 <tr key={`${p.user}/${p.database}`}>
                   <td>{p.user}</td>
@@ -82,11 +84,24 @@ function PoolTable({ pools }: { pools: PoolStats[] }) {
                     {p.mode}
                     {p.paused && <span className="badge">paused</span>}
                   </td>
+                  <td>
+                    <span className={`badge state-${p.backend_state}`}>
+                      {p.backend_state}
+                      {p.backend_state === "backoff" && p.next_probe_in_seconds > 0 &&
+                        ` · probe ${Math.ceil(p.next_probe_in_seconds)}s`}
+                      {p.backend_state === "recovering" && ` · cap ${p.effective_max}/${p.max_size}`}
+                    </span>
+                    {p.dial_failures > 0 && (
+                      <span className="dial-failures" title="Consecutive backend connection failures">
+                        {p.dial_failures} failed
+                      </span>
+                    )}
+                  </td>
                   <td className="num">{p.clients}</td>
                   <td className="num">{p.clients_waiting}</td>
                   <td className="num">{p.servers_active}</td>
                   <td className="num">{p.servers_idle}</td>
-                  <td className="num">{p.max_size}</td>
+                  <td className="num">{p.backend_state === "recovering" ? `${p.effective_max}/${p.max_size}` : p.max_size}</td>
                   <td>
                     <div className="bar" role="meter" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="servers in use">
                       <div className="bar-fill" style={{ width: `${pct}%` }} />
@@ -98,7 +113,7 @@ function PoolTable({ pools }: { pools: PoolStats[] }) {
             })}
             {pools.length === 0 && (
               <tr>
-                <td colSpan={9} className="empty">
+                <td colSpan={10} className="empty">
                   No pools yet. A pool starts when the first client connects.
                 </td>
               </tr>

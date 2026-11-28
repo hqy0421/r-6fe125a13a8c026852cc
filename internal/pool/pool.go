@@ -26,12 +26,27 @@ var (
 	ErrWaitTimeout = errors.New("query_wait_timeout: no server connection available")
 	// ErrPoolClosed means the pooler is shutting down.
 	ErrPoolClosed = errors.New("pool is closed")
+	// ErrBackendUnavailable means the backend is inside its connection recovery window.
+	// The pool fails fast instead of letting clients wait or burning connection attempts.
+	ErrBackendUnavailable = errors.New("backend is in its connection recovery window")
 )
+
+// waiter is one queued client. conn receives an idle connection or nil (a dial permit);
+// err receives a fast-fail error such as ErrBackendUnavailable.
+type waiter struct {
+	conn chan *Conn
+	err  chan error
+}
+
+// backendDialer opens server connections. *Dialer implements it; tests may substitute a fake.
+type backendDialer interface {
+	Dial(ctx context.Context, login Login) (*Conn, error)
+}
 
 // Pool is a set of server connections for one (user, database) pair.
 type Pool struct {
 	Key    Key
-	dialer func() *Dialer
+	dialer func() backendDialer
 
 	mu       sync.Mutex
 	settings config.PoolSettings
@@ -44,12 +59,13 @@ type Pool struct {
 	closed   bool
 	params   map[string]string
 	dialedOK bool // a login has worked, so warm-up dials can work without stored credentials
+	rec      *recovery
 
 	clients atomic.Int64
 }
 
-func newPool(key Key, settings config.PoolSettings, login Login, dialer func() *Dialer) *Pool {
-	return &Pool{Key: key, settings: settings, login: login, dialer: dialer}
+func newPool(key Key, settings config.PoolSettings, login Login, dialer func() backendDialer) *Pool {
+	return &Pool{Key: key, settings: settings, login: login, dialer: dialer, rec: newRecovery()}
 }
 
 // Settings returns the current pool settings.
@@ -122,6 +138,23 @@ func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
 			p.mu.Unlock()
 			return nil, ErrPoolClosed
 		}
+		// During the recovery window only probes may dial. Clients with no idle connection
+		// fail fast so a known-bad backend cannot drain the connection budget or the wait budget.
+		if p.rec.state == StateBackoff || p.rec.state == StateProbing {
+			if n := len(p.idle); n > 0 {
+				c := p.idle[n-1]
+				p.idle = p.idle[:n-1]
+				p.inUse++
+				p.mu.Unlock()
+				if c = p.check(ctx, c); c != nil {
+					return c, nil
+				}
+				continue
+			}
+			p.mu.Unlock()
+			metrics.ErrorsTotal.WithLabelValues(metrics.ErrBackendUnavailable).Inc()
+			return nil, ErrBackendUnavailable
+		}
 		// Skip the queue only when nobody is waiting, so that clients get connections in arrival order.
 		if !p.paused && p.waiters.Len() == 0 {
 			if n := len(p.idle); n > 0 {
@@ -134,19 +167,25 @@ func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
 				}
 				continue
 			}
-			if p.total < p.settings.MaxSize {
+			// During recovery the ramped cap may forbid new dials even below MaxSize;
+			// that still queues (and waits), rather than failing fast.
+			if p.total < p.effectiveMaxLocked() {
 				p.total++
 				p.inUse++
 				p.mu.Unlock()
 				return p.dialNew(ctx)
 			}
 		}
-		ch := make(chan *Conn, 1)
-		el := p.waiters.PushBack(ch)
+		// Full pool, paused, or waiters ahead: queue. A full-but-healthy pool waits for
+		// query_wait_timeout, which is distinct from the recovery window's fast failure.
+		w := &waiter{conn: make(chan *Conn, 1), err: make(chan error, 1)}
+		el := p.waiters.PushBack(w)
 		p.mu.Unlock()
 
 		select {
-		case c := <-ch:
+		case err := <-w.err:
+			return nil, err
+		case c := <-w.conn:
 			if c == nil {
 				// A nil connection is a permit to dial a new one. The dispatcher already counted it.
 				return p.dialNew(ctx)
@@ -157,7 +196,10 @@ func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
 		case <-ctx.Done():
 			p.mu.Lock()
 			select {
-			case c := <-ch:
+			case err := <-w.err:
+				p.mu.Unlock()
+				return nil, err
+			case c := <-w.conn:
 				// The dispatcher gave us a connection or a permit just before the timeout.
 				p.mu.Unlock()
 				if c == nil {
@@ -201,16 +243,19 @@ func (p *Pool) check(ctx context.Context, c *Conn) *Conn {
 	return c
 }
 
+// dialNew opens a connection that the pool already counted in total/inUse. It records the
+// outcome against the backend recovery window, unless the caller canceled the attempt.
 func (p *Pool) dialNew(ctx context.Context) (*Conn, error) {
-	p.mu.Lock()
-	login := p.login
-	login.Database = p.settings.ServerDB
-	p.mu.Unlock()
-	c, err := p.dialer().Dial(ctx, login)
+	c, backendErr, err := p.open(ctx)
 	if err != nil {
 		p.mu.Lock()
 		p.total--
 		p.inUse--
+		// A caller that gave up does not prove the backend is down. Only genuine dial
+		// failures that were not caused by the caller's deadline count toward the window.
+		if backendErr {
+			p.onDialFailureLocked(ctx)
+		}
 		p.dispatchLocked()
 		p.mu.Unlock()
 		metrics.ErrorsTotal.WithLabelValues(metrics.ErrServerConnect).Inc()
@@ -219,11 +264,29 @@ func (p *Pool) dialNew(ctx context.Context) (*Conn, error) {
 	metrics.ServerConnectionsTotal.Inc()
 	p.mu.Lock()
 	p.dialedOK = true
+	p.onDialSuccessLocked()
 	if p.params == nil {
 		p.params = c.Params()
 	}
 	p.mu.Unlock()
 	return c, nil
+}
+
+// open performs the actual dial without touching pool counters or recovery state. The boolean
+// is true when a dial failure came from the backend (refused, timeout, TLS, auth) rather than
+// the caller's context ending first.
+func (p *Pool) open(ctx context.Context) (*Conn, bool, error) {
+	p.mu.Lock()
+	login := p.login
+	login.Database = p.settings.ServerDB
+	p.mu.Unlock()
+	c, err := p.dialer().Dial(ctx, login)
+	if err != nil {
+		// If the caller's context ended during the attempt (deadline or cancel), the
+		// failure is attributable to the client, not to an unreachable backend.
+		return nil, ctx.Err() == nil, err
+	}
+	return c, false, nil
 }
 
 // Release returns a connection to the pool. The caller must leave it idle, outside any transaction.
@@ -259,19 +322,23 @@ func (p *Pool) dispatchLocked() {
 	if p.paused || p.closed {
 		return
 	}
+	// No client dials leave the pool during the window; waiters were evicted when it opened.
+	if p.rec.state == StateBackoff || p.rec.state == StateProbing {
+		return
+	}
 	for p.waiters.Len() > 0 {
 		var c *Conn
 		if n := len(p.idle); n > 0 {
 			c = p.idle[n-1]
 			p.idle = p.idle[:n-1]
-		} else if p.total < p.settings.MaxSize {
+		} else if p.total < p.effectiveMaxLocked() {
 			p.total++
 		} else {
 			return
 		}
 		p.inUse++
-		ch := p.waiters.Remove(p.waiters.Front()).(chan *Conn)
-		ch <- c
+		w := p.waiters.Remove(p.waiters.Front()).(*waiter)
+		w.conn <- c
 	}
 }
 
@@ -279,6 +346,19 @@ func (p *Pool) dispatchLocked() {
 func (p *Pool) Resize(s config.PoolSettings) {
 	p.mu.Lock()
 	p.settings = s
+	// A reload that disables the recovery window must release any pool stuck in it;
+	// otherwise clamp a ramp cap that a smaller max_size now exceeds.
+	if !p.recoveryEnabled() {
+		p.rec.state = StateHealthy
+		p.rec.probeInFlight = false
+		p.rec.cap = 0
+	} else if p.rec.state == StateRecovering {
+		p.rec.cap = min(p.rec.cap, s.MaxSize)
+		if p.rec.cap >= s.MaxSize {
+			p.rec.state = StateHealthy
+			p.rec.cap = 0
+		}
+	}
 	var extra []*Conn
 	for p.total > s.MaxSize && len(p.idle) > 0 {
 		extra = append(extra, p.idle[0])
@@ -348,14 +428,26 @@ func (p *Pool) maintain(ctx context.Context) {
 	}
 	clear(p.idle[len(kept):])
 	p.idle = kept
+	// Warm-up must respect the recovery window: while the backend is down or a probe is
+	// running, no extra dial leaves the pool. During recovery never warm past the ramped cap.
+	warmingAllowed := p.rec.state == StateHealthy || p.rec.state == StateRecovering
 	need := 0
-	if !p.closed && p.canLogin() {
+	if !p.closed && p.canLogin() && warmingAllowed {
 		need = s.MinSize - p.total
+		if p.rec.state == StateRecovering {
+			if room := p.effectiveMaxLocked() - p.total; room < need {
+				need = room
+			}
+		}
+		if need < 0 {
+			need = 0
+		}
 	}
 	for i := 0; i < need; i++ {
 		p.total++
 		p.inUse++
 	}
+	p.maintenanceLocked(now)
 	p.dispatchLocked()
 	p.mu.Unlock()
 
@@ -399,13 +491,23 @@ type Stats struct {
 	ServersTotal   int    `json:"servers_total"`
 	ServersActive  int    `json:"servers_active"`
 	ServersIdle    int    `json:"servers_idle"`
+	// BackendState is healthy, backoff, probing or recovering.
+	BackendState string `json:"backend_state"`
+	// EffectiveMax is the dial budget right now; below max_size while recovering.
+	EffectiveMax int `json:"effective_max"`
+	// DialFailures is the current streak of consecutive backend connection failures.
+	DialFailures int `json:"dial_failures"`
+	// NextProbeIn is seconds until the next restricted probe, 0 when no probe is pending.
+	NextProbeIn float64 `json:"next_probe_in_seconds"`
+	// StateSince is when the pool entered the current backend state.
+	StateSince time.Time `json:"backend_state_since"`
 }
 
 // Stats returns a snapshot of the pool state.
 func (p *Pool) Stats() Stats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return Stats{
+	st := Stats{
 		User:           p.Key.User,
 		Database:       p.Key.Database,
 		Mode:           p.settings.Mode,
@@ -417,5 +519,15 @@ func (p *Pool) Stats() Stats {
 		ServersTotal:   p.total,
 		ServersActive:  p.inUse,
 		ServersIdle:    len(p.idle),
+		BackendState:   p.rec.state,
+		EffectiveMax:   p.effectiveMaxLocked(),
+		DialFailures:   p.rec.failures,
+		StateSince:     p.rec.since,
 	}
+	if p.rec.state == StateBackoff {
+		if d := time.Until(p.rec.nextProbe).Seconds(); d > 0 {
+			st.NextProbeIn = d
+		}
+	}
+	return st
 }

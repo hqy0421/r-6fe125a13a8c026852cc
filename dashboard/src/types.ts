@@ -23,6 +23,11 @@ export interface PoolStats {
   servers_total: number;
   servers_active: number;
   servers_idle: number;
+  backend_state: "healthy" | "backoff" | "probing" | "recovering";
+  effective_max: number;
+  dial_failures: number;
+  next_probe_in_seconds: number;
+  backend_state_since: string;
 }
 
 export interface Event {

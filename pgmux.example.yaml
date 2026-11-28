@@ -62,6 +62,20 @@ pool:
   health_check_period: 30s
   # Runs when a session-mode client disconnects. Empty turns it off.
   reset_query: DISCARD ALL
+  # Per-backend connection recovery window. When this many backend connection attempts fail
+  # in a row, the pool stops client dials and only sends restricted probes. A pool-full wait
+  # or a client cancel never counts as a backend failure. Set the threshold to 0 to disable.
+  server_failure_threshold: 3
+  # First wait before probing a backend that just went down; the wait doubles after each
+  # failed probe up to server_backoff_max.
+  server_backoff_start: 1s
+  server_backoff_max: 30s
+  # While down, pgmux probes the backend at most this far apart, regardless of backoff.
+  server_probe_interval: 1s
+  # After a probe succeeds, client capacity reopens this many connections at a time.
+  server_recovery_step: 1
+  # Time between capacity steps during recovery, until the pool reaches its full size again.
+  server_recovery_interval: 1s
 
 # Per-database overrides. The key is the database name that clients connect to. (No defaults.)
 databases:

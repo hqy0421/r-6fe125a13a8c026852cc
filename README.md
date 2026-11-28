@@ -32,6 +32,8 @@
 - 🔒 **TLS on both sides**, including `verify-full` to Postgres.
 - 📈 **Prometheus metrics**, an admin HTTP API, a live dashboard and a Grafana dashboard.
 - ♻️ **Config hot reload**, graceful shutdown and cancel requests.
+- 🛟 **Per-backend recovery windows**: consecutive connection failures put one pool into a
+  throttled probe/backoff window without affecting other databases, then capacity ramps back.
 - 🧪 **Tested with real drivers** in Go, Python, TypeScript and Java.
 
 ## 🚀 Quick start
@@ -126,6 +128,28 @@ an MD5 hash, or a SCRAM secret. pgmux needs one of these to log in to Postgres:
 - a plaintext password or an MD5 hash, or
 - a SCRAM secret. Then pgmux reuses the SCRAM proof of the first client that logs in, so no
   plaintext password is on disk. `auth_query` uses this method too.
+
+### Backend recovery windows
+
+Each `(user, database)` pool tracks its backend independently. When `server_failure_threshold`
+connection attempts to that backend fail **in a row**, the pool opens a recovery window:
+
+- **backoff** — client dials stop immediately and waiting clients fail fast with SQLSTATE
+  `57P03`, so an unreachable backend cannot drain the connection budget or the
+  `query_wait_timeout`. A full pool (`08P01` / `query_wait_timeout`) and a client cancel are
+  not connection failures, so they never open a window.
+- **probing** — one restricted probe dial runs at a time. The delay doubles from
+  `server_backoff_start` up to `server_backoff_max`, and `server_probe_interval` caps how far
+  apart probes can be. Warm-up (`min_size`) dials are suppressed for the duration; idle
+  connections that still work keep serving.
+- **recovering** — once a probe succeeds, client capacity reopens `server_recovery_step`
+  connections at a time, one step per `server_recovery_interval`, until the pool reaches its
+  full size. A failed client dial during recovery extends the window again.
+
+A long outage of one database never blocks another pool: the window is per pool, visible in
+`GET /pools` (`backend_state`, `effective_max`, `dial_failures`, `next_probe_in_seconds`), on
+the dashboard, and as the `pgmux_backend_state` gauge plus
+`pgmux_backend_state_transitions_total` counter. Set `server_failure_threshold: 0` to disable.
 
 ## 🛠️ Admin API
 

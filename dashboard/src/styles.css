@@ -99,3 +99,10 @@ td { padding: 6px 8px; border-bottom: 1px solid var(--grid); }
 .bar { display: inline-block; vertical-align: middle; width: 120px; height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; }
 .bar-fill { height: 100%; background: var(--series-1); border-radius: 4px; }
 .bar-label { margin-left: 8px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+
+/* Backend recovery window states on the pool table. */
+.state-healthy { color: var(--good); border-color: var(--good); }
+.state-backoff { color: var(--critical); border-color: var(--critical); }
+.state-probing { color: #b26a00; border-color: #b26a00; }
+.state-recovering { color: var(--series-1); border-color: var(--series-1); }
+.dial-failures { margin-left: 6px; font-size: 11px; color: var(--text-muted); }

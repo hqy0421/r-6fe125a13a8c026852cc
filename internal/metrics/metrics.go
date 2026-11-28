@@ -10,13 +10,14 @@ import (
 
 // Error types for the ErrorsTotal counter.
 const (
-	ErrAuthFailed       = "auth_failed"
-	ErrQueryWaitTimeout = "query_wait_timeout"
-	ErrServerConnect    = "server_connect"
-	ErrServerLost       = "server_lost"
-	ErrClientProtocol   = "client_protocol"
-	ErrClientLimit      = "client_limit"
-	ErrCancel           = "cancel"
+	ErrAuthFailed         = "auth_failed"
+	ErrQueryWaitTimeout   = "query_wait_timeout"
+	ErrServerConnect      = "server_connect"
+	ErrServerLost         = "server_lost"
+	ErrClientProtocol     = "client_protocol"
+	ErrClientLimit        = "client_limit"
+	ErrCancel             = "cancel"
+	ErrBackendUnavailable = "backend_unavailable"
 )
 
 // Registry holds all pgmux metrics.
@@ -66,6 +67,13 @@ var (
 		Name:      "session_feature_warnings_total",
 		Help:      "Statements that use session state in transaction mode.",
 	}, []string{"feature"})
+
+	// BackendStateTransitions counts recovery window state changes per pool.
+	BackendStateTransitions = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "pgmux",
+		Name:      "backend_state_transitions_total",
+		Help:      "Backend recovery window state changes, labeled with the state entered (backoff, probing, recovering, healthy).",
+	}, []string{"user", "database", "state"})
 )
 
 // PoolStat is a snapshot of one pool for the pool gauges.
@@ -76,6 +84,7 @@ type PoolStat struct {
 	ServersActive        int
 	ServersIdle          int
 	MaxSize              int
+	BackendState         string
 }
 
 type poolCollector struct {
@@ -91,6 +100,9 @@ var poolGauges = []struct{ name, help string }{
 	{"servers_idle", "Idle server connections."},
 	{"pool_max_size", "Maximum server connections for the pool."},
 }
+
+// backendStates enumerates the recovery window states emitted as a labeled gauge.
+var backendStates = []string{"healthy", "backoff", "probing", "recovering"}
 
 func (c *poolCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range c.descs {
@@ -114,6 +126,13 @@ func (c *poolCollector) Collect(ch chan<- prometheus.Metric) {
 		for name, v := range vals {
 			ch <- prometheus.MustNewConstMetric(c.descs[name], prometheus.GaugeValue, float64(v), s.User, s.Database, s.Mode)
 		}
+		for _, state := range backendStates {
+			v := 0.0
+			if state == s.BackendState {
+				v = 1
+			}
+			ch <- prometheus.MustNewConstMetric(c.descs["backend_state"], prometheus.GaugeValue, v, s.User, s.Database, s.Mode, state)
+		}
 	}
 }
 
@@ -125,9 +144,14 @@ func init() {
 	for _, g := range poolGauges {
 		pc.descs[g.name] = prometheus.NewDesc("pgmux_"+g.name, g.help, []string{"user", "database", "mode"}, nil)
 	}
+	pc.descs["backend_state"] = prometheus.NewDesc(
+		"pgmux_backend_state",
+		"Backend recovery window state (1 for the current state, 0 otherwise).",
+		[]string{"user", "database", "mode", "state"}, nil)
 	Registry.MustRegister(pc,
 		AcquireWait, QueriesTotal, TransactionsTotal, ErrorsTotal,
 		ClientConnectionsTotal, ServerConnectionsTotal, SessionFeatureWarnings,
+		BackendStateTransitions,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

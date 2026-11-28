@@ -408,11 +408,16 @@ func (s *Session) lockBackend() (*pool.Conn, error) {
 	<-done
 	c, err := s.pool.Acquire(s.ctx)
 	if err != nil {
-		if errors.Is(err, pool.ErrWaitTimeout) {
+		switch {
+		case errors.Is(err, pool.ErrWaitTimeout):
 			metrics.ErrorsTotal.WithLabelValues(metrics.ErrQueryWaitTimeout).Inc()
 			return nil, s.fatal("08P01", "query_wait_timeout")
+		case errors.Is(err, pool.ErrBackendUnavailable):
+			// 57P03 cannot_connect_now: the backend is in its recovery window, unlike a full pool.
+			return nil, s.fatal("57P03", "pgmux: backend is temporarily unavailable (connection recovery window)")
+		default:
+			return nil, s.fatal("08006", "pgmux: cannot connect to server: "+err.Error())
 		}
-		return nil, s.fatal("08006", "pgmux: cannot connect to server: "+err.Error())
 	}
 	s.deferred = false
 	s.mu.Lock()

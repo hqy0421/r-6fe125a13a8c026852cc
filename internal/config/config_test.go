@@ -70,3 +70,66 @@ func TestResolve(t *testing.T) {
 		t.Fatalf("Resolve = %q", got)
 	}
 }
+
+func TestRecoveryDefaults(t *testing.T) {
+	cfg, err := Parse([]byte("auth:\n  userlist: users.txt\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.PoolFor("db")
+	if s.FailureThreshold != 3 || s.BackoffStart != time.Second || s.BackoffMax != 30*time.Second ||
+		s.ProbeInterval != time.Second || s.RecoveryStep != 1 || s.RecoveryInterval != time.Second {
+		t.Fatalf("unexpected recovery defaults: %+v", s)
+	}
+}
+
+func TestRecoveryOverrides(t *testing.T) {
+	cfg, err := Parse([]byte(`
+auth: {method: trust}
+pool:
+  default_size: 10
+  server_failure_threshold: 5
+  server_backoff_start: 2s
+  server_backoff_max: 1m
+  server_probe_interval: 3s
+  server_recovery_step: 4
+  server_recovery_interval: 5s
+databases:
+  special:
+    server_failure_threshold: 2
+    server_backoff_start: 500ms
+    server_recovery_step: 7
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.PoolFor("special")
+	if s.FailureThreshold != 2 || s.BackoffStart != 500*time.Millisecond || s.RecoveryStep != 7 {
+		t.Fatalf("database overrides not applied: %+v", s)
+	}
+	// Unspecified override fields inherit the pool defaults.
+	if s.BackoffMax != time.Minute || s.ProbeInterval != 3*time.Second || s.RecoveryInterval != 5*time.Second {
+		t.Fatalf("pool defaults not inherited: %+v", s)
+	}
+}
+
+func TestRecoveryValidation(t *testing.T) {
+	cases := map[string]string{
+		"auth: {method: trust}\npool: {server_failure_threshold: -1}":                      "server_failure_threshold",
+		"auth: {method: trust}\npool: {server_backoff_start: 0s}":                          "server_backoff_start",
+		"auth: {method: trust}\npool: {server_backoff_start: 10s, server_backoff_max: 1s}": "server_backoff_max",
+		"auth: {method: trust}\npool: {server_probe_interval: 0s}":                         "server_probe_interval",
+		"auth: {method: trust}\npool: {server_recovery_step: 0}":                           "server_recovery_step",
+		"auth: {method: trust}\npool: {server_recovery_interval: -1s}":                     "server_recovery_interval",
+	}
+	for data, want := range cases {
+		_, err := Parse([]byte(data))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Parse(%q) err = %v, want it to mention %q", data, err, want)
+		}
+	}
+	// Zero threshold disables the feature, so other zero-valued fields must not be rejected.
+	if _, err := Parse([]byte("auth: {method: trust}\npool: {server_failure_threshold: 0}")); err != nil {
+		t.Fatalf("disabling recovery should validate: %v", err)
+	}
+}

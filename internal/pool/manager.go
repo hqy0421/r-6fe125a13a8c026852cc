@@ -31,6 +31,9 @@ func NewManager(cfg *config.Config, d *Dialer) *Manager {
 // Dialer returns the current dialer.
 func (m *Manager) Dialer() *Dialer { return m.dialer.Load() }
 
+// dialFunc returns the pool dialer hook; the indirection lets config reloads swap dialers.
+func (m *Manager) dialFunc() backendDialer { return m.dialer.Load() }
+
 // Get returns the pool for key and creates it if needed. The login is used only when the pool is new.
 func (m *Manager) Get(key Key, login Login) *Pool {
 	m.mu.Lock()
@@ -38,7 +41,7 @@ func (m *Manager) Get(key Key, login Login) *Pool {
 	if p, ok := m.pools[key]; ok {
 		return p
 	}
-	p := newPool(key, m.cfg.Load().PoolFor(key.Database), login, m.Dialer)
+	p := newPool(key, m.cfg.Load().PoolFor(key.Database), login, m.dialFunc)
 	m.pools[key] = p
 	return p
 }
@@ -104,6 +107,7 @@ func (m *Manager) MetricStats() []metrics.PoolStat {
 			User: s.User, Database: s.Database, Mode: s.Mode,
 			ClientsActive: s.Clients, ClientsWaiting: s.ClientsWaiting,
 			ServersActive: s.ServersActive, ServersIdle: s.ServersIdle, MaxSize: s.MaxSize,
+			BackendState: s.BackendState,
 		})
 	}
 	return out

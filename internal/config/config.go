@@ -90,6 +90,13 @@ type Pool struct {
 	QueryWaitTimeout  Duration `yaml:"query_wait_timeout"`
 	HealthCheckPeriod Duration `yaml:"health_check_period"`
 	ResetQuery        string   `yaml:"reset_query"`
+	// ServerLifetime settings govern the per-backend connection recovery window.
+	ServerFailureThreshold int      `yaml:"server_failure_threshold"`
+	ServerBackoffStart     Duration `yaml:"server_backoff_start"`
+	ServerBackoffMax       Duration `yaml:"server_backoff_max"`
+	ServerProbeInterval    Duration `yaml:"server_probe_interval"`
+	ServerRecoveryStep     int      `yaml:"server_recovery_step"`
+	ServerRecoveryInterval Duration `yaml:"server_recovery_interval"`
 }
 
 // Database overrides pool settings for one database name.
@@ -98,6 +105,13 @@ type Database struct {
 	PoolSize int    `yaml:"pool_size"`
 	MinSize  int    `yaml:"min_size"`
 	PoolMode string `yaml:"pool_mode"`
+	// Recovery window overrides. Zero values fall back to the pool defaults.
+	ServerFailureThreshold int      `yaml:"server_failure_threshold"`
+	ServerBackoffStart     Duration `yaml:"server_backoff_start"`
+	ServerBackoffMax       Duration `yaml:"server_backoff_max"`
+	ServerProbeInterval    Duration `yaml:"server_probe_interval"`
+	ServerRecoveryStep     int      `yaml:"server_recovery_step"`
+	ServerRecoveryInterval Duration `yaml:"server_recovery_interval"`
 }
 
 // User holds per-user limits.
@@ -125,12 +139,18 @@ func Default() *Config {
 			AuthDBName: "postgres",
 		},
 		Pool: Pool{
-			DefaultSize:       20,
-			IdleTimeout:       Duration{10 * time.Minute},
-			MaxLifetime:       Duration{time.Hour},
-			QueryWaitTimeout:  Duration{30 * time.Second},
-			HealthCheckPeriod: Duration{30 * time.Second},
-			ResetQuery:        "DISCARD ALL",
+			DefaultSize:            20,
+			IdleTimeout:            Duration{10 * time.Minute},
+			MaxLifetime:            Duration{time.Hour},
+			QueryWaitTimeout:       Duration{30 * time.Second},
+			HealthCheckPeriod:      Duration{30 * time.Second},
+			ResetQuery:             "DISCARD ALL",
+			ServerFailureThreshold: 3,
+			ServerBackoffStart:     Duration{time.Second},
+			ServerBackoffMax:       Duration{30 * time.Second},
+			ServerProbeInterval:    Duration{time.Second},
+			ServerRecoveryStep:     1,
+			ServerRecoveryInterval: Duration{time.Second},
 		},
 	}
 }
@@ -192,6 +212,13 @@ func (c *Config) Validate() error {
 	if c.Pool.MinSize < 0 || c.Pool.MinSize > c.Pool.DefaultSize {
 		errs = append(errs, errors.New("pool.min_size must be between 0 and pool.default_size"))
 	}
+	if c.Pool.ServerFailureThreshold < 0 {
+		errs = append(errs, errors.New("pool.server_failure_threshold must not be negative"))
+	} else if err := validateRecovery("pool", c.Pool.ServerFailureThreshold, c.Pool.ServerBackoffStart.Duration,
+		c.Pool.ServerBackoffMax.Duration, c.Pool.ServerProbeInterval.Duration,
+		c.Pool.ServerRecoveryStep, c.Pool.ServerRecoveryInterval.Duration); err != nil {
+		errs = append(errs, err)
+	}
 	for name, db := range c.Databases {
 		if db.PoolMode != "" && !validMode(db.PoolMode) {
 			errs = append(errs, fmt.Errorf("databases.%s.pool_mode %q is not valid", name, db.PoolMode))
@@ -199,8 +226,60 @@ func (c *Config) Validate() error {
 		if db.PoolSize < 0 || db.MinSize < 0 {
 			errs = append(errs, fmt.Errorf("databases.%s: sizes must not be negative", name))
 		}
+		if db.ServerFailureThreshold < 0 {
+			errs = append(errs, fmt.Errorf("databases.%s.server_failure_threshold must not be negative", name))
+			continue
+		}
+		// Override fields that stay zero inherit the pool defaults; validate the merged result.
+		threshold := orDefault(db.ServerFailureThreshold, c.Pool.ServerFailureThreshold)
+		if threshold == 0 {
+			continue // feature disabled
+		}
+		if err := validateRecovery("databases."+name, threshold,
+			orDefaultDur(db.ServerBackoffStart.Duration, c.Pool.ServerBackoffStart.Duration),
+			orDefaultDur(db.ServerBackoffMax.Duration, c.Pool.ServerBackoffMax.Duration),
+			orDefaultDur(db.ServerProbeInterval.Duration, c.Pool.ServerProbeInterval.Duration),
+			orDefault(db.ServerRecoveryStep, c.Pool.ServerRecoveryStep),
+			orDefaultDur(db.ServerRecoveryInterval.Duration, c.Pool.ServerRecoveryInterval.Duration)); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
+}
+
+func orDefault(v, def int) int {
+	if v != 0 {
+		return v
+	}
+	return def
+}
+
+func orDefaultDur(v, def time.Duration) time.Duration {
+	if v != 0 {
+		return v
+	}
+	return def
+}
+
+// validateRecovery checks the recovery window settings. A zero failure threshold disables
+// the feature; then the remaining fields are not constrained.
+func validateRecovery(prefix string, threshold int, backoffStart, backoffMax, probeInterval time.Duration, recoveryStep int, recoveryInterval time.Duration) error {
+	if threshold == 0 {
+		return nil
+	}
+	switch {
+	case backoffStart <= 0:
+		return fmt.Errorf("%s.server_backoff_start must be greater than 0", prefix)
+	case backoffMax < backoffStart:
+		return fmt.Errorf("%s.server_backoff_max must be at least server_backoff_start", prefix)
+	case probeInterval <= 0:
+		return fmt.Errorf("%s.server_probe_interval must be greater than 0", prefix)
+	case recoveryStep < 1:
+		return fmt.Errorf("%s.server_recovery_step must be greater than 0", prefix)
+	case recoveryInterval <= 0:
+		return fmt.Errorf("%s.server_recovery_interval must be greater than 0", prefix)
+	}
+	return nil
 }
 
 func validMode(m string) bool { return m == ModeSession || m == ModeTransaction }
@@ -227,6 +306,15 @@ type PoolSettings struct {
 	QueryWaitTimeout time.Duration
 	HealthCheck      time.Duration
 	ResetQuery       string
+
+	// Recovery window for a backend that fails several connection attempts in a row.
+	// FailureThreshold 0 disables the window.
+	FailureThreshold int
+	BackoffStart     time.Duration
+	BackoffMax       time.Duration
+	ProbeInterval    time.Duration
+	RecoveryStep     int
+	RecoveryInterval time.Duration
 }
 
 // PoolFor merges the defaults with the overrides for database db.
@@ -241,6 +329,12 @@ func (c *Config) PoolFor(db string) PoolSettings {
 		QueryWaitTimeout: c.Pool.QueryWaitTimeout.Duration,
 		HealthCheck:      c.Pool.HealthCheckPeriod.Duration,
 		ResetQuery:       c.Pool.ResetQuery,
+		FailureThreshold: c.Pool.ServerFailureThreshold,
+		BackoffStart:     c.Pool.ServerBackoffStart.Duration,
+		BackoffMax:       c.Pool.ServerBackoffMax.Duration,
+		ProbeInterval:    c.Pool.ServerProbeInterval.Duration,
+		RecoveryStep:     c.Pool.ServerRecoveryStep,
+		RecoveryInterval: c.Pool.ServerRecoveryInterval.Duration,
 	}
 	if o, ok := c.Databases[db]; ok {
 		if o.DBName != "" {
@@ -254,6 +348,24 @@ func (c *Config) PoolFor(db string) PoolSettings {
 		}
 		if o.PoolMode != "" {
 			s.Mode = o.PoolMode
+		}
+		if o.ServerFailureThreshold != 0 {
+			s.FailureThreshold = o.ServerFailureThreshold
+		}
+		if o.ServerBackoffStart.Duration > 0 {
+			s.BackoffStart = o.ServerBackoffStart.Duration
+		}
+		if o.ServerBackoffMax.Duration > 0 {
+			s.BackoffMax = o.ServerBackoffMax.Duration
+		}
+		if o.ServerProbeInterval.Duration > 0 {
+			s.ProbeInterval = o.ServerProbeInterval.Duration
+		}
+		if o.ServerRecoveryStep > 0 {
+			s.RecoveryStep = o.ServerRecoveryStep
+		}
+		if o.ServerRecoveryInterval.Duration > 0 {
+			s.RecoveryInterval = o.ServerRecoveryInterval.Duration
 		}
 	}
 	return s

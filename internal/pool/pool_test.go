@@ -104,7 +104,7 @@ func (s *fakeServer) close() {
 	s.wg.Wait()
 }
 
-func (s *fakeServer) dialer(t *testing.T) func() *Dialer {
+func (s *fakeServer) dialer(t *testing.T) func() backendDialer {
 	host, port, _ := net.SplitHostPort(s.ln.Addr().String())
 	var p int
 	for _, ch := range port {
@@ -114,7 +114,7 @@ func (s *fakeServer) dialer(t *testing.T) func() *Dialer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return func() *Dialer { return d }
+	return func() backendDialer { return d }
 }
 
 func settings(size int) config.PoolSettings {
